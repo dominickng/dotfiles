@@ -1,0 +1,235 @@
+#!/bin/bash
+# Delete local branches (plus their worktrees and GitHub remote branches) whose
+# work has landed on the default branch: regular and squash merges, and merged
+# GitHub PRs whose head contains the local branch. Worktrees that can't be
+# removed (local changes, locks) and branches whose GitHub PRs were closed
+# unmerged are also deleted, discarding their changes, unless -i is passed to
+# be asked about each one.
+# Runs as `git cleanup` when on PATH.
+
+interactive=
+case "${1-}" in
+	'') ;;
+	-i|--interactive) interactive=1 ;;
+	*) echo "usage: $(basename "$0") [-i|--interactive]" >&2; exit 2 ;;
+esac
+
+git rev-parse --git-dir >/dev/null 2>&1 || { echo "Not a git repository" >&2; exit 1; }
+
+set -u
+
+# Refresh remote refs so merge checks and remote-branch checks are current
+for r in $(git remote); do
+	git fetch --prune --quiet "$r" || echo "warning: fetch from $r failed" >&2
+done
+
+# Default branch: origin's HEAD if known, else main/master
+main=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)
+main=${main#origin/}
+if [ -z "$main" ]; then
+	for b in main master; do
+		git show-ref --verify --quiet "refs/heads/$b" && { main=$b; break; }
+	done
+fi
+[ -n "$main" ] || { echo "Can't determine the default branch" >&2; exit 1; }
+
+# Compare against the remote copy if there is one (it's freshly fetched)
+target=$main
+git show-ref --verify --quiet "refs/remotes/origin/$main" && target="origin/$main"
+
+current=$(git symbolic-ref --quiet --short HEAD 2>/dev/null)
+main_wt=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
+
+# Worktree path that has the branch checked out, if any
+worktree_for() {
+	git worktree list --porcelain | awk -v ref="refs/heads/$1" '
+		/^worktree / { path = substr($0, 10) }
+		$0 == "branch " ref { print path; exit }'
+}
+
+# Lock reason of the worktree at the given path, or "(no reason)" if it's
+# locked without one; empty if it isn't locked
+lock_reason() {
+	git worktree list --porcelain | awk -v wt="worktree $1" '
+		/^worktree / { cur = ($0 == wt) }
+		cur && /^locked/ { r = substr($0, 8); print (r == "" ? "(no reason)" : r); exit }'
+}
+
+# True if the branch's changes are already in $target: ancestor (regular or
+# fast-forward merge), or a squash of it was applied (git cherry sees an
+# equivalent patch upstream).
+is_merged() {
+	git merge-base --is-ancestor "$1" "$target" && return 0
+	local base squash
+	base=$(git merge-base "$target" "$1") || return 1
+	squash=$(git commit-tree "$1^{tree}" -p "$base" -m _)
+	[ "$(git cherry "$target" "$squash")" = "- $squash" ]
+}
+
+# GitHub PR lookups need gh and an origin on github.com
+gh_remote=
+if command -v gh >/dev/null 2>&1; then
+	case "$(git remote get-url origin 2>/dev/null)" in
+		*github.com*) gh_remote=origin ;;
+	esac
+fi
+
+# Print PRs (not from forks) whose head is one of the given branches, one per
+# line: branch, number, state, head commit, title (tab-separated). Uses one
+# GraphQL request with an aliased lookup per branch.
+fetch_prs() {
+	[ -n "$gh_remote" ] && [ $# -gt 0 ] || return 0
+	local b i=0 vars= body= args=()
+	for b; do
+		vars+=", \$b$i: String!"
+		body+=" b$i: pullRequests(headRefName: \$b$i, first: 20) { nodes { number state headRefOid headRefName title isCrossRepository } }"
+		args+=(-f "b$i=$b")
+		i=$((i + 1))
+	done
+	gh api graphql -F owner='{owner}' -F name='{repo}' "${args[@]}" \
+		-f query="query(\$owner: String!, \$name: String!$vars) { repository(owner: \$owner, name: \$name) {$body } }" \
+		--jq '.data.repository[].nodes[] | select(.isCrossRepository | not) | [.headRefName, (.number | tostring), .state, .headRefOid, .title] | @tsv' ||
+		echo "warning: GitHub PR lookup failed" >&2
+}
+
+pr_rows() {
+	printf '%s\n' "$prs" | awk -F'\t' -v b="$1" '$1 == b'
+}
+
+# Fetch the heads of merged PRs that aren't local, in one fetch
+fetch_merged_heads() {
+	local n state oid refs=()
+	while IFS=$'\t' read -r _ n state oid _; do
+		[ "$state" = MERGED ] && ! git cat-file -e "$oid^{commit}" 2>/dev/null &&
+			refs+=("refs/pull/$n/head")
+	done <<<"$prs"
+	[ ${#refs[@]} -eq 0 ] || git fetch --quiet "$gh_remote" "${refs[@]}" 2>/dev/null
+}
+
+# True if a PR from the branch was merged and the local branch has nothing
+# beyond what was merged
+pr_merged() {
+	local n state oid
+	while IFS=$'\t' read -r _ n state oid _; do
+		[ "$state" = MERGED ] || continue
+		git merge-base --is-ancestor "$1" "$oid" 2>/dev/null && return 0
+	done < <(pr_rows "$1")
+	return 1
+}
+
+# Print "#<number> <title>" if the branch's PRs were all closed unmerged
+pr_closed() {
+	pr_rows "$1" | awk -F'\t' '
+		$3 == "CLOSED" { c = "#" $2 " " $5 }
+		$3 != "CLOSED" { other = 1 }
+		END { if (c != "" && !other) print c }'
+}
+
+# Print why the branch (with worktree path $2) can't be removed, if it can't
+in_use() {
+	if [ "$1" = "$current" ]; then
+		echo "currently checked out"
+	elif [ -n "$2" ] && [ "$2" = "$main_wt" ]; then
+		echo "checked out in the main worktree"
+	fi
+}
+
+# Delete the branch and, if it tracks a branch on a GitHub remote that still
+# exists, that remote branch too
+delete_branch() {
+	local b=$1 remote merge rb url
+	remote=$(git config "branch.$b.remote" 2>/dev/null)
+	merge=$(git config "branch.$b.merge" 2>/dev/null)
+	rb=${merge#refs/heads/}
+	git branch -D --quiet "$b" && echo "Deleted branch $b"
+	[ -n "$remote" ] && [ -n "$rb" ] && [ "$remote" != "." ] || return 0
+	url=$(git remote get-url "$remote" 2>/dev/null)
+	case "$url" in *github.com*) ;; *) return 0 ;; esac
+	git show-ref --verify --quiet "refs/remotes/$remote/$rb" || return 0
+	git push --quiet "$remote" --delete "$rb" && echo "Deleted remote branch $remote/$rb"
+}
+
+# Show the branch's worktree state (if it has one), ask $2 (or assume yes
+# unless interactive), and on yes force-remove the worktree and delete the
+# branch
+confirm_delete() {
+	local b=$1 wt lock ans
+	wt=$(worktree_for "$b")
+	if [ -n "$wt" ]; then
+		echo "Worktree: $wt"
+		lock=$(lock_reason "$wt")
+		[ -n "$lock" ] && echo "Locked: $lock"
+		git -C "$wt" status --short
+	fi
+	if [ -n "$interactive" ]; then
+		read -r -p "$2 [y/N] " ans </dev/tty
+	else
+		ans=y
+	fi
+	case "$ans" in
+		[yY]*)
+			if [ -n "$wt" ]; then
+				git worktree remove --force --force "$wt" || return
+				echo "Removed worktree $wt"
+			fi
+			delete_branch "$b"
+			;;
+		*) echo "Kept $b" ;;
+	esac
+}
+
+merged=()
+unmerged=()
+for b in $(git for-each-ref --format='%(refname:short)' refs/heads); do
+	[ "$b" = "$main" ] && continue
+	if is_merged "$b"; then merged+=("$b"); else unmerged+=("$b"); fi
+done
+
+prs=$(fetch_prs ${unmerged[@]+"${unmerged[@]}"})
+fetch_merged_heads
+closed=()
+for b in ${unmerged[@]+"${unmerged[@]}"}; do
+	if pr_merged "$b"; then
+		merged+=("$b")
+	else
+		c=$(pr_closed "$b")
+		[ -n "$c" ] && closed+=("$b"$'\t'"$c")
+	fi
+done
+
+dirty=()
+for b in ${merged[@]+"${merged[@]}"}; do
+	wt=$(worktree_for "$b")
+	reason=$(in_use "$b" "$wt")
+	if [ -n "$reason" ]; then
+		echo "Skipping $b: $reason"
+		continue
+	fi
+	if [ -n "$wt" ]; then
+		if ! git worktree remove "$wt" 2>/dev/null; then
+			dirty+=("$b")
+			continue
+		fi
+		echo "Removed worktree $wt"
+	fi
+	delete_branch "$b"
+done
+
+for b in ${dirty[@]+"${dirty[@]}"}; do
+	echo
+	echo "Branch $b is merged but its worktree can't be removed:"
+	confirm_delete "$b" "Discard changes, unlock and delete worktree and branch?"
+done
+
+for entry in ${closed[@]+"${closed[@]}"}; do
+	b=${entry%%$'\t'*}
+	echo
+	echo "Branch $b has a closed, unmerged PR (${entry#*$'\t'})"
+	reason=$(in_use "$b" "$(worktree_for "$b")")
+	if [ -n "$reason" ]; then
+		echo "Skipping: $reason"
+		continue
+	fi
+	echo "$(git rev-list --count "$target..$b") commit(s) not on $main"
+	confirm_delete "$b" "Delete it (with any worktree and remote branch)?"
+done

@@ -62,6 +62,7 @@ make linux
 | `inputrc` | Readline config (Linux) |
 | `claude/` | Claude Code skills and config |
 | `codex/` | Codex skills and config |
+| `bin/` | Scripts symlinked into `~/.local/bin` (`git-cleanup`) |
 
 ## Makefile targets
 
@@ -76,6 +77,7 @@ make linux
 | `make keybindings` | Symlink `DefaultKeyBinding.dict` (macOS) |
 | `make tpm` | Install tmux plugin manager and its plugins |
 | `make claude` | Symlink Claude config and install claude CLI |
+| `make bin` | Symlink `bin/` scripts into `~/.local/bin` |
 | `make ssh-key` | Generate SSH key if one doesn't exist |
 | `make macos` | Apply macOS system defaults (not run by `make mac`) |
 | `make unlink` | Remove symlinks |
