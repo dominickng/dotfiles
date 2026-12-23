@@ -134,15 +134,16 @@ in_use() {
 	fi
 }
 
-# Delete the branch and, if it tracks a branch on a GitHub remote that still
-# exists, that remote branch too
+# Delete the branch and, if it tracks a same-named branch on a GitHub remote
+# that still exists, that remote branch too. Other upstreams are left alone:
+# a branch created from origin/main tracks main itself.
 delete_branch() {
 	local b=$1 remote merge rb url
 	remote=$(git config "branch.$b.remote" 2>/dev/null)
 	merge=$(git config "branch.$b.merge" 2>/dev/null)
 	rb=${merge#refs/heads/}
 	git branch -D --quiet "$b" && echo "Deleted branch $b"
-	[ -n "$remote" ] && [ -n "$rb" ] && [ "$remote" != "." ] || return 0
+	[ -n "$remote" ] && [ "$rb" = "$b" ] && [ "$remote" != "." ] || return 0
 	url=$(git remote get-url "$remote" 2>/dev/null)
 	case "$url" in *github.com*) ;; *) return 0 ;; esac
 	git show-ref --verify --quiet "refs/remotes/$remote/$rb" || return 0
